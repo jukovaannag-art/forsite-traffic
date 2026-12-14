@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import hmac
 import os
 import sys
 import time
@@ -132,18 +133,68 @@ def load_weather(start: date, end: date) -> dict[date, str]:
     }
 
 
-def notes_storage() -> notes_store.Storage:
-    """Токен на запись живёт в секретах Streamlit, рядом с кодом его нет.
+def secret(name: str) -> str:
+    """Значение из секретов Streamlit, пустая строка - если его нет.
 
     Секретов может не быть вовсе (локальный запуск) - тогда st.secrets бросает
     исключение уже на обращении к ключу, и это нормальный режим, а не сбой.
     """
-    token = ""
     try:
-        token = str(st.secrets.get("GITHUB_TOKEN", ""))
+        return str(st.secrets.get(name, "")).strip()
     except Exception:  # noqa: BLE001 - файла секретов нет: работаем локально
-        token = ""
+        return ""
+
+
+def notes_storage() -> notes_store.Storage:
+    """Токен на запись живёт в секретах Streamlit, рядом с кодом его нет."""
+    token = secret("GITHUB_TOKEN")
     return notes_store.Storage(path=NOTES_PATH, token=token or os.environ.get("GITHUB_TOKEN", ""))
+
+
+GATE_OPEN, GATE_ASK, GATE_BROKEN = "open", "ask", "broken"
+
+
+def gate_state(today: date, start_raw: str, password: str) -> str:
+    """Нужен ли пароль сегодня.
+
+    Пароль и дата включения - в секретах (DASHBOARD_PASSWORD, PASSWORD_FROM),
+    в коде их нет. Дата - по Иркутску, как и всё «сегодня» в дашборде.
+    Ошибка в настройке закрывает дашборд, а не открывает: опечатка в дате или
+    забытый пароль не должны молча оставить его публичным.
+    """
+    if not start_raw:
+        # Даты нет: пароль задан - спрашиваем сразу, не задан - защиты нет
+        # вовсе (локальный запуск).
+        return GATE_ASK if password else GATE_OPEN
+    try:
+        start = date.fromisoformat(start_raw)
+    except ValueError:
+        return GATE_BROKEN
+    if today < start:
+        return GATE_OPEN
+    return GATE_ASK if password else GATE_BROKEN
+
+
+def password_gate() -> bool:
+    """Показывает форму пароля, когда он нужен. True - можно рисовать дашборд."""
+    password = secret("DASHBOARD_PASSWORD")
+    state = gate_state(today_irkutsk(), secret("PASSWORD_FROM"), password)
+    if state == GATE_OPEN or st.session_state.get("authed"):
+        return True
+    if state == GATE_BROKEN:
+        st.error("Доступ к дашборду временно закрыт: не настроен пароль. Напишите администратору.")
+        return False
+
+    with st.form("login"):
+        typed = st.text_input("Пароль", type="password")
+        submitted = st.form_submit_button("Войти")
+    if submitted:
+        # compare_digest - сравнение за постоянное время, без подсказки по длине совпадения.
+        if hmac.compare_digest(typed.encode(), password.encode()):
+            st.session_state["authed"] = True
+            st.rerun()
+        st.error("Неверный пароль.")
+    return False
 
 
 @st.cache_data(ttl=60, show_spinner=False)
@@ -664,6 +715,8 @@ def period_totals(
 
 def main() -> None:
     st.title("🚦 Пробки Иркутска")
+    if not password_gate():
+        return
     st.caption(
         "Балл пробок снимается раз в час с 7:00 до 23:00 по Иркутску "
         "(сборщик опрашивает источники каждые 10 минут, в час засчитывается первый удачный замер). "
